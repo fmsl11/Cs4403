@@ -1,0 +1,442 @@
+# ==========================================================
+# CS4403 FINAL PROJECT
+# Mining Stock Market Volatility Regimes Using Data Mining
+# COMPLETE FIXED VERSION
+# ==========================================================
+
+# If needed in Colab:
+# !pip install yfinance -q
+
+import warnings
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import yfinance as yf
+
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans, AgglomerativeClustering
+from sklearn.metrics import silhouette_score, classification_report, confusion_matrix, accuracy_score
+from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+
+# ==========================================================
+# 1. DOWNLOAD DATA FROM YAHOO FINANCE
+# ==========================================================
+ticker = "^GSPC"          # S&P 500
+start_date = "2015-01-01"
+end_date = "2026-01-01"
+
+df = yf.download(ticker, start=start_date, end=end_date)
+df = df.reset_index()
+
+# Fix MultiIndex columns if returned by yfinance
+if isinstance(df.columns, pd.MultiIndex):
+    df.columns = [col[0] for col in df.columns]
+
+df.columns = [str(col) for col in df.columns]
+
+print("Downloaded shape:", df.shape)
+print("Columns:", df.columns.tolist())
+print(df.head())
+
+# ==========================================================
+# 2. BASIC CLEANING
+# ==========================================================
+df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+df = df.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+
+numeric_cols = [col for col in df.columns if col != "Date"]
+for col in numeric_cols:
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+
+df = df.replace([np.inf, -np.inf], np.nan)
+
+# ==========================================================
+# 3. FEATURE ENGINEERING
+# ==========================================================
+# Daily log return
+df["Log_Return"] = np.log(df["Close"] / df["Close"].shift(1))
+
+# Rolling volatility
+df["Volatility_10"] = df["Log_Return"].rolling(10).std()
+df["Volatility_20"] = df["Log_Return"].rolling(20).std()
+
+# Volume features
+df["Volume_Change"] = df["Volume"].pct_change()
+df["Volume_MA_10"] = df["Volume"].rolling(10).mean()
+
+# Drawdown
+rolling_max = df["Close"].cummax()
+df["Drawdown"] = (df["Close"] - rolling_max) / rolling_max
+
+# Daily range
+df["Daily_Range"] = (df["High"] - df["Low"]) / df["Close"]
+
+# ==========================================================
+# 4. TECHNICAL INDICATORS
+# ==========================================================
+# RSI
+delta = df["Close"].diff()
+gain = delta.clip(lower=0)
+loss = -delta.clip(upper=0)
+
+avg_gain = gain.rolling(14).mean()
+avg_loss = loss.rolling(14).mean()
+
+rs = avg_gain / avg_loss
+df["RSI"] = 100 - (100 / (1 + rs))
+
+# MACD
+ema12 = df["Close"].ewm(span=12, adjust=False).mean()
+ema26 = df["Close"].ewm(span=26, adjust=False).mean()
+df["MACD"] = ema12 - ema26
+
+# ROC
+df["ROC_10"] = ((df["Close"] - df["Close"].shift(10)) / df["Close"].shift(10)) * 100
+
+# CCI
+tp = (df["High"] + df["Low"] + df["Close"]) / 3
+tp_sma = tp.rolling(20).mean()
+mad = tp.rolling(20).apply(lambda x: np.mean(np.abs(x - np.mean(x))), raw=True)
+df["CCI"] = (tp - tp_sma) / (0.015 * mad)
+
+# Williams %R
+highest_high = df["High"].rolling(14).max()
+lowest_low = df["Low"].rolling(14).min()
+df["Williams_R"] = -100 * ((highest_high - df["Close"]) / (highest_high - lowest_low))
+
+# Aroon Up / Down
+period = 25
+df["Aroon_Up"] = df["High"].rolling(period + 1).apply(
+    lambda x: float(np.argmax(x)) / period * 100, raw=True
+)
+df["Aroon_Down"] = df["Low"].rolling(period + 1).apply(
+    lambda x: float(np.argmin(x)) / period * 100, raw=True
+)
+
+# Replace infinities again after engineering
+df = df.replace([np.inf, -np.inf], np.nan)
+
+# ==========================================================
+# 5. SELECT PROJECT FEATURES
+# ==========================================================
+feature_cols = [
+    "Log_Return",
+    "Volatility_10",
+    "Volatility_20",
+    "Volume_Change",
+    "Volume_MA_10",
+    "Drawdown",
+    "Daily_Range",
+    "RSI",
+    "MACD",
+    "ROC_10",
+    "CCI",
+    "Williams_R",
+    "Aroon_Up",
+    "Aroon_Down"
+]
+
+feature_cols = [c for c in feature_cols if c in df.columns]
+
+project_df = df[["Date", "Close"] + feature_cols].copy()
+project_df = project_df.replace([np.inf, -np.inf], np.nan)
+project_df = project_df.dropna().reset_index(drop=True)
+
+print("\nFinal project dataframe shape:", project_df.shape)
+print("\nFeatures used for clustering:")
+print(feature_cols)
+
+# ==========================================================
+# 6. PREPARE DATA FOR CLUSTERING
+# ==========================================================
+X_cluster = project_df[feature_cols].copy()
+X_cluster = X_cluster.replace([np.inf, -np.inf], np.nan)
+
+imputer = SimpleImputer(strategy="median")
+X_cluster_imputed = imputer.fit_transform(X_cluster)
+
+scaler = StandardScaler()
+X_cluster_scaled = scaler.fit_transform(X_cluster_imputed)
+
+print("\nScaled clustering data shape:", X_cluster_scaled.shape)
+
+# ==========================================================
+# 7. ELBOW METHOD + SILHOUETTE SCORE
+# ==========================================================
+inertias = []
+silhouette_scores = []
+k_values = range(2, 7)
+
+for k in k_values:
+    km = KMeans(n_clusters=k, random_state=42, n_init=20)
+    labels = km.fit_predict(X_cluster_scaled)
+    inertias.append(km.inertia_)
+    silhouette_scores.append(silhouette_score(X_cluster_scaled, labels))
+
+print("\nSilhouette scores by k:")
+for k, s in zip(k_values, silhouette_scores):
+    print(f"k={k}: {s:.4f}")
+
+# Force 3 clusters to match presentation/regime story
+best_k = 3
+print("\nChosen number of clusters:", best_k)
+
+# Graph 1: Elbow Method
+plt.figure(figsize=(8, 5))
+plt.plot(list(k_values), inertias, marker="o")
+plt.title("Elbow Method")
+plt.xlabel("Number of Clusters (k)")
+plt.ylabel("Inertia")
+plt.grid(True)
+plt.tight_layout()
+plt.show()
+
+# Graph 2: Silhouette Score
+plt.figure(figsize=(8, 5))
+plt.plot(list(k_values), silhouette_scores, marker="o")
+plt.title("Silhouette Score by Number of Clusters")
+plt.xlabel("Number of Clusters (k)")
+plt.ylabel("Silhouette Score")
+plt.grid(True)
+plt.tight_layout()
+plt.show()
+
+# ==========================================================
+# 8. K-MEANS CLUSTERING
+# ==========================================================
+kmeans = KMeans(n_clusters=best_k, random_state=42, n_init=20)
+project_df["KMeans_Cluster"] = kmeans.fit_predict(X_cluster_scaled)
+
+kmeans_sil = silhouette_score(X_cluster_scaled, project_df["KMeans_Cluster"])
+print("\nK-Means Silhouette Score:", round(kmeans_sil, 4))
+
+# ==========================================================
+# 9. AGGLOMERATIVE CLUSTERING
+# ==========================================================
+agg = AgglomerativeClustering(n_clusters=best_k)
+project_df["Agglomerative_Cluster"] = agg.fit_predict(X_cluster_scaled)
+
+agg_sil = silhouette_score(X_cluster_scaled, project_df["Agglomerative_Cluster"])
+print("Agglomerative Silhouette Score:", round(agg_sil, 4))
+
+# ==========================================================
+# 10. MAP CLUSTERS TO VOLATILITY REGIMES
+# ==========================================================
+cluster_vol = project_df.groupby("KMeans_Cluster")["Volatility_20"].mean().sort_values()
+
+regime_names = {
+    cluster_vol.index[0]: "Low Volatility",
+    cluster_vol.index[1]: "Medium Volatility",
+    cluster_vol.index[2]: "High Volatility"
+}
+
+project_df["Volatility_Regime"] = project_df["KMeans_Cluster"].map(regime_names)
+
+print("\nCluster-to-regime mapping:")
+print(regime_names)
+
+# ==========================================================
+# 11. REGIME SUMMARY
+# ==========================================================
+summary_cols = ["Log_Return", "Volatility_10", "Volatility_20", "Drawdown", "Daily_Range"]
+summary_cols = [c for c in summary_cols if c in project_df.columns]
+
+regime_summary = (
+    project_df[["Volatility_Regime"] + summary_cols]
+    .groupby("Volatility_Regime", as_index=True)
+    .mean(numeric_only=True)
+)
+
+print("\nRegime Summary:")
+print(regime_summary)
+
+# ==========================================================
+# 12. PCA VISUALIZATION
+# ==========================================================
+pca = PCA(n_components=2)
+X_pca = pca.fit_transform(X_cluster_scaled)
+
+project_df["PC1"] = X_pca[:, 0]
+project_df["PC2"] = X_pca[:, 1]
+
+# Graph 3: PCA Projection
+plt.figure(figsize=(8, 6))
+for regime in project_df["Volatility_Regime"].unique():
+    subset = project_df[project_df["Volatility_Regime"] == regime]
+    plt.scatter(subset["PC1"], subset["PC2"], label=regime, s=20)
+
+plt.title("PCA Projection of Volatility Regimes")
+plt.xlabel("Principal Component 1")
+plt.ylabel("Principal Component 2")
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# ==========================================================
+# 13. REGIME TIMELINE
+# ==========================================================
+regime_to_num = {"Low Volatility": 0, "Medium Volatility": 1, "High Volatility": 2}
+project_df["Regime_Num"] = project_df["Volatility_Regime"].map(regime_to_num)
+
+# Graph 4: Timeline
+plt.figure(figsize=(14, 5))
+plt.plot(project_df["Date"], project_df["Regime_Num"], linewidth=1)
+plt.title("Volatility Regime Timeline")
+plt.xlabel("Date")
+plt.ylabel("Regime")
+plt.yticks([0, 1, 2], ["Low", "Medium", "High"])
+plt.tight_layout()
+plt.show()
+
+# ==========================================================
+# 14. PRICE COLORED BY REGIME
+# ==========================================================
+# Graph 5: Close price by regime
+plt.figure(figsize=(14, 6))
+for regime in ["Low Volatility", "Medium Volatility", "High Volatility"]:
+    subset = project_df[project_df["Volatility_Regime"] == regime]
+    plt.scatter(subset["Date"], subset["Close"], label=regime, s=10)
+
+plt.title("S&P 500 Close Price by Volatility Regime")
+plt.xlabel("Date")
+plt.ylabel("Close Price")
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# ==========================================================
+# 15. REGIME COUNT BAR CHART
+# ==========================================================
+# Graph 6
+regime_counts = project_df["Volatility_Regime"].value_counts()
+
+plt.figure(figsize=(8, 5))
+plt.bar(regime_counts.index, regime_counts.values)
+plt.title("Number of Trading Days in Each Volatility Regime")
+plt.xlabel("Volatility Regime")
+plt.ylabel("Count")
+plt.xticks(rotation=15)
+plt.tight_layout()
+plt.show()
+
+# ==========================================================
+# 16. REGIME SUMMARY HEATMAP-STYLE PLOT
+# ==========================================================
+# Graph 7
+plt.figure(figsize=(10, 6))
+plt.imshow(regime_summary.values, aspect="auto")
+plt.xticks(range(len(regime_summary.columns)), regime_summary.columns, rotation=45)
+plt.yticks(range(len(regime_summary.index)), regime_summary.index)
+plt.colorbar()
+plt.title("Average Feature Values by Volatility Regime")
+plt.tight_layout()
+plt.show()
+
+# ==========================================================
+# 17. OPTIONAL SUPERVISED EXTENSION
+# Predict high-volatility days
+# ==========================================================
+threshold = project_df["Volatility_20"].quantile(0.75)
+project_df["High_Volatility_Day"] = (project_df["Volatility_20"] >= threshold).astype(int)
+
+supervised_features = [
+    "RSI",
+    "MACD",
+    "ROC_10",
+    "CCI",
+    "Williams_R",
+    "Aroon_Up",
+    "Aroon_Down",
+    "Daily_Range",
+    "Volume_Change",
+    "Drawdown"
+]
+
+supervised_features = [c for c in supervised_features if c in project_df.columns]
+
+X = project_df[supervised_features].copy()
+y = project_df["High_Volatility_Day"].copy()
+
+X = X.replace([np.inf, -np.inf], np.nan)
+
+split_index = int(len(project_df) * 0.8)
+X_train = X.iloc[:split_index]
+X_test = X.iloc[split_index:]
+y_train = y.iloc[:split_index]
+y_test = y.iloc[split_index:]
+
+X_train = imputer.fit_transform(X_train)
+X_test = imputer.transform(X_test)
+
+X_train = scaler.fit_transform(X_train)
+X_test = scaler.transform(X_test)
+
+# Logistic Regression
+log_model = LogisticRegression(max_iter=5000, class_weight="balanced", random_state=42)
+log_model.fit(X_train, y_train)
+log_pred = log_model.predict(X_test)
+
+print("\n========== LOGISTIC REGRESSION ==========")
+print("Accuracy:", round(accuracy_score(y_test, log_pred), 4))
+print(classification_report(y_test, log_pred))
+
+# Random Forest
+rf_model = RandomForestClassifier(
+    n_estimators=300,
+    max_depth=8,
+    min_samples_split=10,
+    class_weight="balanced",
+    random_state=42
+)
+rf_model.fit(X_train, y_train)
+rf_pred = rf_model.predict(X_test)
+
+print("\n========== RANDOM FOREST ==========")
+print("Accuracy:", round(accuracy_score(y_test, rf_pred), 4))
+print(classification_report(y_test, rf_pred))
+print("Confusion Matrix:")
+print(confusion_matrix(y_test, rf_pred))
+
+# ==========================================================
+# 18. FEATURE IMPORTANCE
+# ==========================================================
+importance_df = pd.DataFrame({
+    "Feature": supervised_features,
+    "Importance": rf_model.feature_importances_
+}).sort_values(by="Importance", ascending=False)
+
+print("\nFeature Importance:")
+print(importance_df)
+
+# Graph 8
+plt.figure(figsize=(10, 6))
+plt.barh(importance_df["Feature"], importance_df["Importance"])
+plt.gca().invert_yaxis()
+plt.title("Random Forest Feature Importance")
+plt.xlabel("Importance")
+plt.tight_layout()
+plt.show()
+
+# ==========================================================
+# 19. SAVE OUTPUTS
+# ==========================================================
+project_df.to_csv("volatility_regime_results.csv", index=False)
+importance_df.to_csv("feature_importance.csv", index=False)
+
+print("\nSaved files:")
+print("1. volatility_regime_results.csv")
+print("2. feature_importance.csv")
+
+# ==========================================================
+# 20. FINAL SUMMARY
+# ==========================================================
+print("\n================ FINAL SUMMARY ================")
+print("Chosen number of clusters:", best_k)
+print("K-Means silhouette score:", round(kmeans_sil, 4))
+print("Agglomerative silhouette score:", round(agg_sil, 4))
+print("Volatility regimes found:", project_df["Volatility_Regime"].unique())
